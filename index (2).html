@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>كاميرا المراقبة</title>
+<style>
+body{margin:0;padding:16px;font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:520px;margin-inline:auto}
+video{width:100%;background:#000;border-radius:12px}
+input,button{width:100%;box-sizing:border-box;padding:12px;margin:5px 0;border-radius:8px;border:1px solid #444;background:#222;color:#eee;font-size:16px}
+input[type=range]{padding:0}
+button{background:#2563eb;border:0}
+#status{font-weight:bold;margin:8px 0}
+#black{position:fixed;inset:0;background:#000;display:none;z-index:9}
+</style>
+</head>
+<body>
+<h2>كاميرا المراقبة <small>(نسخة 4)</small></h2>
+<div id="live"></div>
+<video id="video" autoplay muted playsinline></video>
+<div id="status">متوقفة</div>
+<div id="queue"></div>
+<input id="url" dir="ltr" placeholder="رابط Apps Script (ينتهي بـ /exec)">
+<input id="key" dir="ltr" type="password" placeholder="كلمة السر">
+<label>حساسية الحركة<input id="sens" type="range" min="1" max="10" value="6"></label>
+<button id="test">اختبار الاتصال بدرايف</button>
+<button id="toggle">ابدأ المراقبة</button>
+<button id="dim">تعتيم الشاشة (المس للعودة)</button>
+<button id="share">نسخ رابط المشاهدة المباشرة</button>
+<div id="black"></div>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const QUIET_MS = 5000, MAX_MS = 60000;
+let stream, timer, recorder, prev, wake, lastMotion, recStart, startedAt, running = false, uploading = false;
+
+for (const id of ['url', 'key', 'sens']) {
+  try { const v = localStorage.getItem(id); if (v) $(id).value = v; } catch {}
+  $(id).onchange = () => { try { localStorage.setItem(id, $(id).value); } catch {} };
+}
+const status = t => $('status').textContent = t;
+
+// قائمة انتظار محلية حتى لا تضيع المقاطع عند انقطاع الإنترنت
+const dbReady = new Promise((res, rej) => {
+  const r = indexedDB.open('cam', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('clips', { autoIncrement: true });
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function store(mode, fn) {
+  const db = await dbReady;
+  return new Promise((res, rej) => {
+    const tx = db.transaction('clips', mode);
+    const req = fn(tx.objectStore('clips'));
+    tx.oncomplete = () => res(req.result);
+    tx.onerror = tx.onabort = () => rej(tx.error);
+  });
+}
+
+async function send(body) {
+  // بدون ترويسة Content-Type مخصصة لتجنب طلب CORS المسبق
+  const r = await fetch($('url').value.trim(), { method: 'POST', body: JSON.stringify({ key: $('key').value, ...body }) });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error);
+}
+const toBase64 = blob => new Promise((res, rej) => {
+  const f = new FileReader();
+  f.onload = () => res(f.result.slice(f.result.lastIndexOf(',') + 1));
+  f.onerror = () => rej(f.error);
+  f.readAsDataURL(blob);
+});
+
+async function upload() {
+  if (uploading) return;
+  uploading = true;
+  try {
+    for (const k of await store('readonly', s => s.getAllKeys())) {
+      const c = await store('readonly', s => s.get(k));
+      await send({ name: c.name, mime: c.blob.type.split(';')[0], data: await toBase64(c.blob) });
+      await store('readwrite', s => s.delete(k));
+    }
+    $('queue').textContent = 'كل المقاطع مرفوعة';
+  } catch (e) {
+    $('queue').textContent = 'تعذر الرفع، ستعاد المحاولة (' + e.message + ')';
+  }
+  uploading = false;
+}
+setInterval(upload, 30000);
+
+function record() {
+  const type = ['video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+  const chunks = [], began = new Date();
+  const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 1000000, audioBitsPerSecond: 64000 });
+  rec.ondataavailable = e => chunks.push(e.data);
+  rec.onstop = async () => {
+    const blob = new Blob(chunks, { type: rec.mimeType || type });
+    const stamp = new Date(began - began.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-');
+    const name = stamp + (blob.type.includes('mp4') ? '.mp4' : '.webm');
+    try { await store('readwrite', s => s.add({ name, blob })); upload(); }
+    catch { $('queue').textContent = 'تعذر حفظ المقطع، تحقق من مساحة الهاتف'; }
+  };
+  rec.start();
+  recorder = rec;
+  recStart = Date.now();
+}
+function stopRecording() {
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+  recorder = null;
+}
+
+const canvas = document.createElement('canvas');
+canvas.width = 64; canvas.height = 48;
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+function detect() {
+  if ($('video').readyState < 2) return;
+  ctx.drawImage($('video'), 0, 0, 64, 48);
+  const d = ctx.getImageData(0, 0, 64, 48).data;
+  const gray = new Float32Array(64 * 48);
+  let mean = 0;
+  for (let i = 0; i < gray.length; i++) mean += gray[i] = (d[i*4] + d[i*4+1] + d[i*4+2]) / 3;
+  mean /= gray.length;
+  let changed = 0;
+  // طرح متوسط الإضاءة يقلل الإنذارات الكاذبة عند تغير الضوء
+  if (prev) for (let i = 0; i < gray.length; i++) if (Math.abs((gray[i] - mean) - (prev.g[i] - prev.mean)) > 25) changed++;
+  prev = { g: gray, mean };
+  const now = Date.now();
+  if (now - startedAt < 3000) return status('تجهيز الكاميرا...');
+  if (changed / gray.length > (11 - $('sens').value) * 0.005) {
+    lastMotion = now;
+    if (!recorder) record();
+  }
+  if (recorder && (now - lastMotion > QUIET_MS || now - recStart > MAX_MS)) stopRecording();
+  status(recorder ? '🔴 حركة: جارٍ التسجيل' : '🟢 تراقب');
+}
+
+async function lockScreen() {
+  try { wake = await navigator.wakeLock.request('screen'); } catch {}
+}
+async function start() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 640, height: 480 }, audio: true });
+  } catch (e) { return status('تعذر فتح الكاميرا أو الميكروفون: ' + e.message); }
+  $('video').srcObject = stream;
+  running = true; prev = null; startedAt = Date.now();
+  timer = setInterval(detect, 200);
+  $('toggle').textContent = 'إيقاف';
+  lockScreen();
+}
+function stop() {
+  running = false;
+  clearInterval(timer);
+  stopRecording();
+  // مهلة قصيرة حتى يكتمل آخر مقطع قبل إغلاق الكاميرا
+  const old = stream;
+  setTimeout(() => old.getTracks().forEach(t => t.stop()), 500);
+  wake?.release();
+  $('toggle').textContent = 'ابدأ المراقبة';
+  status('متوقفة');
+}
+
+$('toggle').onclick = async () => {
+  $('toggle').disabled = true;
+  if (running) stop(); else await start();
+  $('toggle').disabled = false;
+};
+$('test').onclick = async () => {
+  status('جارٍ الاختبار...');
+  try { await send({ ping: true }); status('✅ الاتصال بدرايف يعمل'); }
+  catch (e) { status('❌ فشل الاتصال: ' + e.message); }
+};
+$('dim').onclick = () => $('black').style.display = 'block';
+$('black').onclick = () => $('black').style.display = 'none';
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden || !running) return;
+  lockScreen();
+  if (stream.getVideoTracks()[0].readyState === 'ended') { stop(); await start(); }
+});
+upload();
+window.addEventListener('hashchange', () => location.reload());
+
+// البث المباشر: الهاتف الآخر يتصل ويرسل كلمة السر، فتتصل به الكاميرا
+const viewId = new URLSearchParams(location.hash.slice(1)).get('view');
+let camId = '';
+try { camId = localStorage.getItem('camId') || ''; } catch {}
+if (!camId) {
+  camId = 'cam-' + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+  try { localStorage.setItem('camId', camId); } catch {}
+}
+$('share').onclick = async () => {
+  const link = location.origin + location.pathname + '#view=' + camId;
+  try { await navigator.clipboard.writeText(link); status('تم نسخ رابط المشاهدة'); }
+  catch { prompt('انسخ الرابط', link); }
+};
+
+if (typeof Peer === 'undefined') {
+  $('queue').textContent = 'البث المباشر غير متاح حاليًا';
+} else if (!viewId) {
+  // بعد تحديث الصفحة قد يبقى المعرف محجوزًا لثوان، فنعيد المحاولة
+  const live = t => $('live').textContent = 'البث: ' + t;
+  const startHost = () => {
+    live('جارٍ الاتصال...');
+    const host = new Peer(camId);
+    host.on('open', () => live('جاهز للمشاهدة'));
+    host.on('connection', conn => conn.on('data', d => {
+      if (!$('key').value || !d || d.key !== $('key').value) return conn.send('كلمة السر غير صحيحة');
+      if (!running) return conn.send('المراقبة متوقفة على هاتف الكاميرا');
+      conn.send('جارٍ فتح البث...');
+      host.call(conn.peer, stream);
+    }));
+    host.on('disconnected', () => setTimeout(() => { if (!host.destroyed) host.reconnect(); }, 5000));
+    host.on('error', e => {
+      live('خطأ (' + e.type + ')');
+      if (host.destroyed || e.type === 'unavailable-id') { host.destroy(); setTimeout(startHost, 5000); }
+    });
+  };
+  startHost();
+} else {
+  for (const id of ['url', 'sens', 'test', 'toggle', 'dim', 'share', 'queue']) $(id).style.display = 'none';
+  document.querySelector('label').style.display = 'none';
+  const video = $('video');
+  video.controls = true;
+  const btn = document.createElement('button');
+  btn.textContent = 'مشاهدة البث';
+  $('key').after(btn);
+  status('أدخل كلمة السر');
+  const viewer = new Peer();
+  viewer.on('call', call => {
+    call.answer();
+    call.on('stream', remote => {
+      video.srcObject = remote;
+      video.play().catch(() => {});
+      status('🔴 بث مباشر (الصوت من أزرار الفيديو)');
+    });
+    call.on('close', () => status('انقطع البث، اضغط مشاهدة مرة أخرى'));
+  });
+  viewer.on('error', e => status(e.type === 'peer-unavailable' ? 'هاتف الكاميرا غير متصل' : 'تعذر الاتصال: ' + e.type));
+  btn.onclick = () => {
+    if (!viewer.open) return status('لم يكتمل الاتصال، حاول بعد ثوان');
+    status('جارٍ الاتصال...');
+    const conn = viewer.connect(viewId);
+    conn.on('open', () => conn.send({ key: $('key').value }));
+    conn.on('data', status);
+  };
+}
+</script>
+</body>
+</html>
